@@ -8,6 +8,8 @@ __pycache__/
 environment.yml
 environment_isambard.yml
 ipopt.opt
-data/bioreactor_simulation/slurm_scripts/
-data/bioreactor_simulation/plotting_scripts/
-data/bioreactor_simulation/results/
+experiments/slurm_scripts/
+experiment/pbs_scripts/
+data/fed_batch_reactor/results/
+data/vdpo/results/
+

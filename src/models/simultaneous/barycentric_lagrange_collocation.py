@@ -11,13 +11,18 @@ class BarycentricInterpolation:
     Uses formulas from https://people.maths.ox.ac.uk/trefethen/barycentric.pdf 
     to compute the barycentric weights, interpolant matrix and collocation differentiation matrix. 
     """
-    def __init__(self, start_time: float, end_time: float, num_colloc_nodes: int, transcription_method: str = None, num_res_eval_nodes: int = None):
+    def __init__(self, start_time: float, end_time: float, num_colloc_nodes: int, transcription_method: str = None, num_res_eval_nodes: int = None,
+                 obs_times: np.ndarray = None):
         self.start_time = start_time
         self.end_time = end_time
         self.num_colloc_nodes = num_colloc_nodes
         self.colloc_grid = self.generate_chebyshev_nodes_second_kind() 
         self.bary_ws = self.compute_chebyshev_second_kind_barycentric_weights()
         self.D_colloc = self.compute_colloc_diff_matrix()
+
+        # Optional: matrix evaluating the interpolant at the observation times (for a data misfit on non-resampled observations)
+        if obs_times is not None:
+            self.L_obs = self.compute_obs_eval_matrix(obs_times)
 
         if transcription_method == 'irrdc': 
             if num_res_eval_nodes is not None:
@@ -98,6 +103,25 @@ class BarycentricInterpolation:
         print(f"Number of node clashes between res eval grid and colloc grid: {len(node_clash_indices)} of {self.num_res_eval_nodes} res eval nodes.")
 
         return node_clash_indices, L
+
+    def compute_obs_eval_matrix(self, obs_times):
+        '''
+        Returns the (len(obs_times), num_colloc_nodes) matrix L_obs of lagrange basis polynomial values at the observation
+        times, L_obs[i, j] = L_j(obs_times[i]), so that the interpolant through the node values Y is evaluated at the
+        observation times by L_obs @ Y. A row is one-hot if its observation time coincides with a collocation node.
+        '''
+        obs_times = np.asarray(obs_times, dtype=np.float64)
+        L = np.zeros((obs_times.shape[0], self.num_colloc_nodes), dtype=np.float64)
+
+        for i, t in enumerate(obs_times):
+            clash = np.flatnonzero(np.isclose(t, self.colloc_grid, rtol=0, atol=1e-12))
+            if clash.size > 0:
+                L[i, clash[0]] = 1 # barycentric formula is 0/0 at a node; the interpolant equals that node's value
+            else:
+                terms = self.bary_ws / (t - self.colloc_grid) # w_j / (t - xi_j) for every node j
+                L[i, :] = terms / np.sum(terms)
+
+        return L
 
     def compute_res_diff_matrix(self, node_clash_indices):
         '''Returns the differentiation matrix of the lagrange polynomial interpolant at self.res_eval_grid.'''

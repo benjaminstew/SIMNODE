@@ -1,5 +1,11 @@
 """
-Multiprocessing wrapper to organize NODEPyomo submodels for ADMM-based training, and ADMM algorithm logic.
+Multi-block ADMM training of a collocation-based Neural ODE: the ADMM algorithm logic, plus the
+multiprocessing wrapper that solves the blocks' sub-NLPs in parallel.
+
+Nomenclature (as in node_pyomo_admm.py): the T training trajectories are partitioned into B blocks.
+Block b holds S_b trajectories, stitched block-diagonally into one sub-NLP with local NN parameters
+theta_b, which ADMM drives towards the consensus parameters theta_bar. A 'submodel' is the Pyomo
+model (node_pyomo_admm.NODEPyomo) of one block's sub-NLP; there is one worker per block.
 """
 import os
 for thread_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -19,7 +25,7 @@ BARRIER = None # shared barrier enforcing a strict 1:1 task->worker mapping
 
 def init_worker(id_queue: mp.Queue, submodel_config: dict, barrier):
     global WORKER, BARRIER
-    worker_id = id_queue.get() # = submodel index, per order of worker process creation
+    worker_id = id_queue.get() # = block index, per order of worker process creation
     WORKER = MPWorker(worker_id, submodel_config)
     BARRIER = barrier
 
@@ -39,7 +45,7 @@ def solve_worker(payload: dict):
         WORKER.solve_submodel(payload["solver_options"])
         return (WORKER.worker_id, WORKER.submodel_Ws, WORKER.submodel_bs, WORKER.submodel_obj)
     finally:
-        # Barrier blocks each worker until all N have finished, forcing strict 1:1 batch->worker mapping 
+        # Barrier holds each worker until all of them have finished, forcing strict 1:1 block->worker mapping 
         # a failed solve still releases the barrier instead of
         # deadlocking; the exception still propagates via pool.map
         if BARRIER is not None:
@@ -51,7 +57,7 @@ def solve_worker(payload: dict):
 
 class MPWorker:
     '''
-    Wraps a NODEPyomo submodel and handles all Pyomo subproblem <-> numpy ADMM communication.
+    Wraps the NODEPyomo submodel of one block and handles all Pyomo sub-NLP <-> numpy ADMM communication.
     Used directly in the main process for sequential mode, or inside worker processes for
     parallel mode.
     '''
@@ -59,31 +65,32 @@ class MPWorker:
         self.worker_id = worker_id
         self.layer_sizes = submodel_config['layer_sizes']
         self.warmstart_start_iter = submodel_config.get('warmstart_start_iter', 25)
-        group = submodel_config['subp_groups'][worker_id]
+        traj_idxs = submodel_config['block_traj_idxs'][worker_id] # trajectories of this worker's block
         self.submodel = NODEPyomo(
-            Y_obs=submodel_config['Y_obs'][group],
+            trajs=[submodel_config['trajs'][i] for i in traj_idxs],
             layer_sizes=self.layer_sizes,
             end_time=submodel_config['end_time'],
             state_lower_bound=submodel_config['state_lower_bound'],
             state_upper_bound=submodel_config['state_upper_bound'],
             param_lower_bound=submodel_config['param_lower_bound'],
             param_upper_bound=submodel_config['param_upper_bound'],
-            obs_times=submodel_config['obs_times'],
             l2_reg_param=submodel_config['l2_reg_param'],
             admm_submodel=True,
             admm_penalty_param=submodel_config['admm_penalty_param'],
             transcription_method=submodel_config['transcription_method'],
             irrdc_param=submodel_config['irrdc_param'],
             num_res_eval_nodes=submodel_config['num_res_eval_nodes'],
+            resample_obs=submodel_config['resample_obs'],
+            num_colloc_nodes=submodel_config['num_colloc_nodes'],
             # if warm_init=False then get reproducible per-worker Xavier draw
             seed=submodel_config.get('worker_seeds', [None])[worker_id]
         )
-        self.submodel_obj = float("nan")  # final subproblem objective (incl. ADMM consensus penalty), refreshed each solve
+        self.submodel_obj = float("nan")  # final sub-NLP objective (incl. ADMM consensus penalty), refreshed each solve
 
         if submodel_config['warm_init']:
             self.submodel_Ws = submodel_config['warm_init_submodel_Ws'][worker_id] 
             self.submodel_bs = submodel_config['warm_init_submodel_bs'][worker_id] 
-            # broadcast warm init submodel params, consensus params and dual vars from the b=0 warmup solve 
+            # broadcast warm init submodel params, consensus params and dual vars from the first-trajectory warmup solve 
             self.broadcast_consensus_and_duals(
                 submodel_config['warm_init_consensus_Ws'],
                 submodel_config['warm_init_consensus_bs'],
@@ -146,8 +153,8 @@ class MPWorker:
             self.submodel.model.dual_var_Ws[l].W.store_values(self.ndarray_to_dict(dual_var_Ws[l-1]))
             self.submodel.model.dual_var_bs[l].b.store_values(self.ndarray_to_dict(dual_var_bs[l-1]))
 
-            # Subproblem warm start:
-            # "consensus" -> start each subproblem at the prev iter's consensus
+            # Sub-NLP warm start:
+            # "consensus" -> start each block's sub-NLP at the prev iter's consensus
             # "relaxed" -> start at its previous relaxed params θ̂_b, if relaxation used
             # "previous" -> leave the model at its own last converged solve
             if iteration_count > self.warmstart_start_iter:
@@ -158,7 +165,7 @@ class MPWorker:
                     self.submodel.model.Ws[l].W.set_values(self.ndarray_to_dict(relaxed_submodels_Ws[l-1]))
                     self.submodel.model.bs[l].b.set_values(self.ndarray_to_dict(relaxed_submodels_bs[l-1]))
 
-            # warm init submodel from b=0 submodel params
+            # warm init submodel from the first-trajectory warmup solve's params
             if warm_init:
                 self.submodel.model.Ws[l].W.set_values(self.ndarray_to_dict(warm_init_submodel_Ws[l-1]))
                 self.submodel.model.bs[l].b.set_values(self.ndarray_to_dict(warm_init_submodel_bs[l-1]))
@@ -171,7 +178,7 @@ class PoolManager:
     opens/closes the pool and dispatches work via Pool.map.
     """
     def __init__(self, num_workers: int, submodel_config: dict):
-        self.num_workers = num_workers # one worker per ADMM subproblem
+        self.num_workers = num_workers # one worker per ADMM block
         self.pool = self.open_pool(submodel_config)
 
     def open_pool(self, submodel_config: dict):
@@ -210,18 +217,17 @@ class PoolManager:
 
 class ADMM:
     """
-    Main interface between ADMM consensus problem and Pyomo subproblems.
+    Main interface between the ADMM consensus problem and the blocks' Pyomo sub-NLPs.
     Owns the consensus parameters, dual variables, and all ADMM algorithm logic.
     Set use_pool=False (default) to run sequentially for testing.
     """
     def __init__(self,
-            Y_obs: np.ndarray, 
+            trajs: list, # T trajectory dicts, each with 'obs_times' (num_obs,) and 'Y_obs' (num_obs, state_dim); see node_pyomo_admm.NODEPyomo
             layer_sizes: list, 
             end_time: float,
             state_lower_bound: float, state_upper_bound: float,
             param_lower_bound: float, param_upper_bound: float,
             l2_reg_param: float,
-            obs_times: np.ndarray = None,
             use_pool: bool = True,
             admm_warm_init: bool = True,
             adaptive_admm_penalty: bool = True,
@@ -233,26 +239,31 @@ class ADMM:
             num_res_eval_nodes: int = None,
             relaxation_alpha: float = None, # under-relaxation weight α (θ̂ = α·θ + (1-α)·z); α<1 damps
             relaxation_start_iter: int = None, # iter after which relaxed aggregation activates
-            warmstart_start_iter: int = None,# iter after which subproblem warm start (consensus/relaxed) activates
-            num_batches_per_subp: int = 1, # trajectories stitched block-diagonally into each subproblem (K)
-            num_subproblems: int = None, # if set, overrides ceil(num_batches / K): split evenly into this many subproblems
+            warmstart_start_iter: int = None,# iter after which sub-NLP warm start (consensus/relaxed) activates
+            trajs_per_block: int = 1, # S: trajectories stitched block-diagonally into each block
+            num_blocks: int = None, # B: if set, overrides ceil(num_traj / trajs_per_block): split evenly into this many blocks
             admm_penalty_init: float = 1.0, # initial ρ (then adapted if adaptive_admm_penalty, else fixed)
-            seed: int = None # master seed; warmup init (warm_init) + per-worker child seeds
+            seed: int = None, # master seed; warmup init (warm_init) + per-worker child seeds
+            resample_obs: bool = False, # True: cubic-spline resample the observations onto the collocation grid; False: fit raw observations through the collocation polynomial
+            num_colloc_nodes: int = None # collocation nodes per trajectory; must be specified when resample_obs=False
     ):
         self.seed = seed
-        self.Y_obs = Y_obs # ndarray (num_batches, batch_size, state_dim)
-        self.num_batches, self.batch_size, self.state_dim = self.Y_obs.shape
+        # Per-trajectory dictionaries: trajectories may differ in observation times and number of observations,
+        # but share the time span [0, end_time] and the number of collocation nodes (see node_pyomo_admm.NODEPyomo).
+        self.trajs = trajs
+        self.num_traj = len(trajs)
+        self.state_dim = np.asarray(trajs[0]['Y_obs']).shape[-1]
 
-        # Multi-block ADMM: group the num_batches trajectories into num_subproblems subproblems
-        # (block-diagonal, sharing one θ). The count is either given directly (e.g. by the sweep's
-        # subproblem-size rule) or derived from a fixed K = num_batches_per_subp as ceil(num_batches / K).
-        if num_subproblems is None:
-            num_subproblems = int(np.ceil(self.num_batches / num_batches_per_subp))
-        self.num_subproblems = int(np.clip(num_subproblems, 1, self.num_batches))
-        # Contiguous chunks of Y_obs rows. Rows arrive in the (unsorted) per-repeat random training
-        # permutation order, so groups are random per repeat and nearly nested across B within a repeat.
-        # array_split spreads the remainder, so group sizes differ by at most one.
-        self.subp_groups = [[int(b) for b in g] for g in np.array_split(np.arange(self.num_batches), self.num_subproblems)]
+        # Multi-block ADMM: partition the T = num_traj trajectories into B = num_blocks blocks (each a
+        # block-diagonal sub-NLP with its own θ_b). The count is either given directly (e.g. by the
+        # sweep's block-size rule) or derived from a fixed trajs_per_block as ceil(num_traj / trajs_per_block).
+        if num_blocks is None:
+            num_blocks = int(np.ceil(self.num_traj / trajs_per_block))
+        self.num_blocks = int(np.clip(num_blocks, 1, self.num_traj))
+        # Contiguous chunks of trajs. Trajectories arrive in the (unsorted) per-repeat random training
+        # permutation order, so blocks are random per repeat and nearly nested across T within a repeat.
+        # array_split spreads the remainder, so block sizes S_b differ by at most one.
+        self.block_traj_idxs = [[int(t) for t in idxs] for idxs in np.array_split(np.arange(self.num_traj), self.num_blocks)]
 
         self.layer_sizes = layer_sizes
         self.adaptive_admm_tol = adaptive_admm_tol
@@ -274,7 +285,8 @@ class ADMM:
         self.transcription_method = transcription_method
         self.irrdc_param = irrdc_param
         self.num_res_eval_nodes = num_res_eval_nodes
-        self.obs_times = obs_times  # submodels interpolate Y_obs onto the collocation grid if not already
+        self.resample_obs = resample_obs  # how the submodels form the data misfit (see node_pyomo_admm.NODEPyomo)
+        self.num_colloc_nodes = num_colloc_nodes
         self.relaxation_alpha = relaxation_alpha
         self.relaxation_start_iter = relaxation_start_iter
         self.warmstart_start_iter = warmstart_start_iter
@@ -285,25 +297,25 @@ class ADMM:
         else:
             self.consensus_Ws = [np.zeros((self.layer_sizes[l], self.layer_sizes[l+1])) for l in range(len(self.layer_sizes) - 1)]
             self.consensus_bs = [np.zeros((1, self.layer_sizes[l+1])) for l in range(len(self.layer_sizes) - 1)]
-            self.submodels_Ws = [[None for _ in range(len(self.layer_sizes) - 1)] for _ in range(self.num_subproblems)]
-            self.submodels_bs = [[None for _ in range(len(self.layer_sizes) - 1)] for _ in range(self.num_subproblems)]
+            self.submodels_Ws = [[None for _ in range(len(self.layer_sizes) - 1)] for _ in range(self.num_blocks)]
+            self.submodels_bs = [[None for _ in range(len(self.layer_sizes) - 1)] for _ in range(self.num_blocks)]
 
-        self.submodels_obj = [float("nan") for _ in range(self.num_subproblems)] # final subproblem objective, overwritten each solve
+        self.submodels_obj = [float("nan") for _ in range(self.num_blocks)] # final sub-NLP objective per block, overwritten each solve
         self.relaxed_submodels_Ws = self.submodels_Ws
         self.relaxed_submodels_bs = self.submodels_bs
 
-        # Shared-seed cold init: every subproblem receives the SAME master seed, so with warm_init=False
-        # all subproblems draw the IDENTICAL Xavier weights (biases zero). Because the monolithic model
-        # is seeded with the same master, mono and every ADMM subproblem start from the same θ within a
+        # Shared-seed cold init: every block receives the SAME master seed, so with warm_init=False
+        # all blocks draw the IDENTICAL Xavier weights (biases zero). Because the monolithic model
+        # is seeded with the same master, mono and every ADMM block start from the same θ within a
         # repeat -- initialisation is a single controlled factor, varied only across repeats (different
-        # master seed). Subproblems still diverge during solving because their trajectory data differ.
+        # master seed). Blocks still diverge during solving because their trajectory data differ.
         # (Under 'spawn' each child process gets independent OS entropy, so passing an explicit seed is
         # what makes the init reproducible at all.) None -> workers stay unseeded (nondeterministic).
-        self.worker_seeds = [seed] * self.num_subproblems
+        self.worker_seeds = [seed] * self.num_blocks
 
         submodel_config = {
-            'Y_obs': Y_obs,
-            'subp_groups': self.subp_groups, # worker_id -> list of trajectory indices for that subproblem
+            'trajs': trajs,
+            'block_traj_idxs': self.block_traj_idxs, # worker_id (= block) -> list of trajectory indices in that block
             'layer_sizes': layer_sizes,
             'end_time': end_time,
             'state_lower_bound': state_lower_bound,
@@ -315,7 +327,8 @@ class ADMM:
             'transcription_method': transcription_method,
             'irrdc_param': irrdc_param,
             'num_res_eval_nodes': num_res_eval_nodes,
-            'obs_times': obs_times, 
+            'resample_obs': resample_obs,
+            'num_colloc_nodes': num_colloc_nodes,
             'init_dual_var_Ws': self.dual_var_Ws, 
             'init_dual_var_bs': self.dual_var_bs,
             'warm_init': admm_warm_init,
@@ -324,13 +337,13 @@ class ADMM:
             'warm_init_submodel_Ws': self.submodels_Ws,
             'warm_init_submodel_bs': self.submodels_bs,
             'warmstart_start_iter': warmstart_start_iter,
-            'worker_seeds': self.worker_seeds # per-subproblem child seed for weights init
+            'worker_seeds': self.worker_seeds # per-block child seed for weights init
         }
         if use_pool:
             self.workers = None # MPWorker instances live in child processes
-            self.pool_manager = PoolManager(self.num_subproblems, submodel_config)
+            self.pool_manager = PoolManager(self.num_blocks, submodel_config)
         else:
-            self.workers = [MPWorker(i, submodel_config) for i in range(self.num_subproblems)]
+            self.workers = [MPWorker(i, submodel_config) for i in range(self.num_blocks)]
             self.pool_manager = None
 
         # per-iteration training metric recording
@@ -341,14 +354,14 @@ class ADMM:
         }
         self.residual_history = {
             "primal_avg": [],
-            "primal_per_batch": [], # list[np.ndarray]: per-subproblem primal residual
+            "primal_per_block": [], # list[np.ndarray]: per-block primal residual
             "dual": [],
             "rho": [],
             "eps_pri": [], # adaptive Boyd primal tolerance
             "eps_dual": [] # adaptive Boyd dual tolerance
         }
         self.objective_history = {
-            "obj_per_batch": [] # list[list]: per-subproblem final objective
+            "obj_per_block": [] # list[list]: per-block final sub-NLP objective
         }
 
         # Definitive final metrics at the converged consensus params (set by the final eval at the
@@ -364,11 +377,11 @@ class ADMM:
     def warm_init_params(self):
         '''
         Warm-initialise the consensus params and  
-        all submodel params from a single (unpenalised) submodel solve.
+        all submodel params from a single (unpenalised) solve on the first trajectory.
         '''
         warmup_model = NODEPyomo(
             seed=self.seed, # reproducible Xavier init for the single warmup solve
-            Y_obs=self.Y_obs[:1], # first trajectory (kept 3-D (1, N, D)) for the warmup solve
+            trajs=self.trajs[:1], # first trajectory only, for the warmup solve
             layer_sizes=self.layer_sizes,
             end_time=self.end_time,
             state_lower_bound=self.state_lower_bound, state_upper_bound=self.state_upper_bound,
@@ -378,7 +391,8 @@ class ADMM:
             transcription_method=self.transcription_method,
             irrdc_param=self.irrdc_param,  
             num_res_eval_nodes=self.num_res_eval_nodes,
-            obs_times=self.obs_times
+            resample_obs=self.resample_obs,
+            num_colloc_nodes=self.num_colloc_nodes
         )
         solver_options = {
             "max_iter": 500,
@@ -393,19 +407,19 @@ class ADMM:
         init_consensus_bs = [warmup_model.pyomo_var_to_numpy(
                                 warmup_model.model.bs[l].b, (1, self.layer_sizes[l])
                             ) for l in warmup_model.model.l]
-        init_submodels_Ws = [[w.copy() for w in init_consensus_Ws] for _ in range(self.num_subproblems)]
-        init_submodels_bs = [[b.copy() for b in init_consensus_bs] for _ in range(self.num_subproblems)]
+        init_submodels_Ws = [[w.copy() for w in init_consensus_Ws] for _ in range(self.num_blocks)]
+        init_submodels_bs = [[b.copy() for b in init_consensus_bs] for _ in range(self.num_blocks)]
 
         return init_consensus_Ws, init_consensus_bs, init_submodels_Ws, init_submodels_bs
 
     def zero_init_dual_vars(self):
         dual_var_Ws = [
             [np.zeros((self.layer_sizes[l], self.layer_sizes[l+1])) for l in range(len(self.layer_sizes) - 1)]
-            for _ in range(self.num_subproblems)
+            for _ in range(self.num_blocks)
         ]
         dual_var_bs = [
             [np.zeros((1, self.layer_sizes[l+1])) for l in range(len(self.layer_sizes) - 1)]
-            for _ in range(self.num_subproblems)
+            for _ in range(self.num_blocks)
         ]
         return dual_var_Ws, dual_var_bs
 
@@ -414,7 +428,7 @@ class ADMM:
 
     def solve_submodels_sequential(self, solver_options: dict, iteration_count: int,
                                    warmstart_mode: str = "consensus"):
-        for i in range(self.num_subproblems):
+        for i in range(self.num_blocks):
             self.workers[i].broadcast_consensus_and_duals(
                 self.consensus_Ws, self.consensus_bs,
                 self.dual_var_Ws[i], self.dual_var_bs[i],
@@ -459,13 +473,13 @@ class ADMM:
 
         self.consensus_Ws = [w.copy() for w in self.submodels_Ws[0]]
         self.consensus_bs = [b.copy() for b in self.submodels_bs[0]]
-        for b in range(1, self.num_subproblems):
+        for b in range(1, self.num_blocks):
             for l in range(len(self.layer_sizes) - 1):
                 self.consensus_Ws[l] += self.submodels_Ws[b][l]
                 self.consensus_bs[l] += self.submodels_bs[b][l]
         for l in range(len(self.layer_sizes) - 1):
-            self.consensus_Ws[l] /= self.num_subproblems
-            self.consensus_bs[l] /= self.num_subproblems
+            self.consensus_Ws[l] /= self.num_blocks
+            self.consensus_bs[l] /= self.num_blocks
 
         return old_consensus_Ws, old_consensus_bs
 
@@ -484,28 +498,28 @@ class ADMM:
         old_consensus_Ws = [w.copy() for w in self.consensus_Ws]
         old_consensus_bs = [b.copy() for b in self.consensus_bs]
 
-        # relaxed per-batch params θ̂_b (self.submodels_* stay the raw solve, used for the residuals)
+        # relaxed per-block params θ̂_b (self.submodels_* stay the raw solve, used for the residuals)
         self.relaxed_submodels_Ws = [
             [alpha * self.submodels_Ws[b][l] + (1.0 - alpha) * old_consensus_Ws[l]
             for l in range(len(self.layer_sizes) - 1)]
-            for b in range(self.num_subproblems)
+            for b in range(self.num_blocks)
         ]
         self.relaxed_submodels_bs = [
             [alpha * self.submodels_bs[b][l] + (1.0 - alpha) * old_consensus_bs[l]
             for l in range(len(self.layer_sizes) - 1)]
-            for b in range(self.num_subproblems)
+            for b in range(self.num_blocks)
         ]
 
         # consensus = mean of relaxed submodel params
         self.consensus_Ws = [w.copy() for w in self.relaxed_submodels_Ws[0]]
         self.consensus_bs = [b.copy() for b in self.relaxed_submodels_bs[0]]
-        for b in range(1, self.num_subproblems):
+        for b in range(1, self.num_blocks):
             for l in range(len(self.layer_sizes) - 1):
                 self.consensus_Ws[l] += self.relaxed_submodels_Ws[b][l]
                 self.consensus_bs[l] += self.relaxed_submodels_bs[b][l]
         for l in range(len(self.layer_sizes) - 1):
-            self.consensus_Ws[l] /= self.num_subproblems
-            self.consensus_bs[l] /= self.num_subproblems
+            self.consensus_Ws[l] /= self.num_blocks
+            self.consensus_bs[l] /= self.num_blocks
 
         return old_consensus_Ws, old_consensus_bs
 
@@ -524,11 +538,11 @@ class ADMM:
 
     def update_dual_vars(self):
         '''
-        Update dual variables for each subproblem. Call after update_consensus_params.
+        Update the dual variables λ_b of each block. Call after update_consensus_params.
         Uses self.relaxed_submodels_* (the raw solves for mean/loss-weighted; the relaxed θ̂ for
         relaxed) so the dual variable retains zero sum.
         '''
-        for b in range(self.num_subproblems):
+        for b in range(self.num_blocks):
             for l in range(len(self.layer_sizes) - 1):
                 self.dual_var_Ws[b][l] += (
                     self.admm_penalty_param * (self.relaxed_submodels_Ws[b][l] - self.consensus_Ws[l])
@@ -540,10 +554,10 @@ class ADMM:
     def compute_primal_residual(self):
         '''
         Returns the total primal residual r = sqrt(Σ_b||θ_b^k - θ^k||^2_2) and the vector of
-        per-subproblem squared residuals ||θ_b^k - θ^k||^2_2, as tuple (total_r_primal, r_primal).
+        per-block squared residuals ||θ_b^k - θ^k||^2_2, as tuple (total_r_primal, r_primal).
         '''
-        r_primal = np.zeros(self.num_subproblems) # store per-subproblem primal residuals
-        for b in range(self.num_subproblems):
+        r_primal = np.zeros(self.num_blocks) # store per-block primal residuals
+        for b in range(self.num_blocks):
             for l in range(len(self.layer_sizes) - 1):
                 r_primal[b] += np.linalg.norm(self.submodels_Ws[b][l] - self.consensus_Ws[l]) ** 2
                 r_primal[b] += np.linalg.norm(self.submodels_bs[b][l] - self.consensus_bs[l]) ** 2
@@ -552,13 +566,13 @@ class ADMM:
 
     def compute_dual_residual(self, consensus_Ws, consensus_bs):
         '''
-        Returns the dual residual s = sqrt(num_subproblems)*rho^k*||(θ^k - θ^{k-1})||_2.
+        Returns the dual residual s = sqrt(num_blocks)*rho^k*||(θ^k - θ^{k-1})||_2.
         '''
         s = 0.0
         for l in range(len(self.layer_sizes) - 1):
             s += np.linalg.norm(self.consensus_Ws[l] - consensus_Ws[l]) ** 2
             s += np.linalg.norm(self.consensus_bs[l] - consensus_bs[l]) ** 2
-        s_dual = np.sqrt(self.num_subproblems) * self.admm_penalty_param * np.sqrt(s)
+        s_dual = np.sqrt(self.num_blocks) * self.admm_penalty_param * np.sqrt(s)
 
         return s_dual
 
@@ -599,12 +613,12 @@ class ADMM:
           ε_pri = sqrt(B*P) * abs_tol + rel_tol * max[(sum_b||theta_b||_2^2)^0.5, (B*||consensus||_2^2)^0.5]
         Recomputed each ADMM iteration from the current submodel and consensus params.
         '''
-        eps_abs = np.sqrt(self.num_subproblems * self.num_params) * abs_tol
+        eps_abs = np.sqrt(self.num_blocks * self.num_params) * abs_tol
         if not self.adaptive_admm_tol:
             return eps_abs
 
-        Ax = np.zeros(self.num_subproblems)
-        for b in range(self.num_subproblems):
+        Ax = np.zeros(self.num_blocks)
+        for b in range(self.num_blocks):
             for l in range(len(self.layer_sizes) - 1):
                 Ax[b] += (np.linalg.norm(submodels_Ws[b][l]) ** 2)
                 Ax[b] += (np.linalg.norm(submodels_bs[b][l]) ** 2)
@@ -614,7 +628,7 @@ class ADMM:
         for l in range(len(self.layer_sizes) - 1):
             Bz += (np.linalg.norm(consensus_Ws[l]) ** 2)
             Bz += (np.linalg.norm(consensus_bs[l]) ** 2)
-        norm_Bz = np.sqrt(self.num_subproblems * Bz)
+        norm_Bz = np.sqrt(self.num_blocks * Bz)
 
         return eps_abs + rel_tol * max(norm_Ax, norm_Bz)
 
@@ -626,12 +640,12 @@ class ADMM:
         Boyd's adaptive dual tolerance (abs floor NOT scaled by ρ):
           ε_dual = sqrt(B*P)*abs_tol + rel_tol * (sum_b||lambda_b||_2^2)^0.5
         '''
-        eps_abs = np.sqrt(self.num_subproblems * self.num_params) * abs_tol
+        eps_abs = np.sqrt(self.num_blocks * self.num_params) * abs_tol
         if not self.adaptive_admm_tol:
             return eps_abs
 
-        Ay = np.zeros(self.num_subproblems)
-        for b in range(self.num_subproblems):
+        Ay = np.zeros(self.num_blocks)
+        for b in range(self.num_blocks):
             for l in range(len(self.layer_sizes) - 1):
                 Ay[b] += (np.linalg.norm(dual_var_Ws[b][l]) ** 2)
                 Ay[b] += (np.linalg.norm(dual_var_bs[b][l]) ** 2)
@@ -652,27 +666,27 @@ class ADMM:
     ):
         '''
         MSE between observed trajectories and trajectories predicted
-        with the current consensus parameters. The MSE is computed per batch, then
-        the mean and std across batches are returned. If return_range=True, also
+        with the current consensus parameters. The MSE is computed per trajectory, then
+        the mean and std across trajectories are returned. If return_range=True, also
         returns the (min, max) per-trajectory MSE, i.e. (mean, std, mse_min, mse_max).
         '''
         nan_out = (np.nan, np.nan, np.nan, np.nan) if return_range else (np.nan, np.nan)
-        per_batch_mse = []
-        for b in range(Y_obs.shape[0]):
-            y0 = Y_obs[b, 0, :]
+        per_traj_mse = []
+        for traj in range(Y_obs.shape[0]):
+            y0 = Y_obs[traj, 0, :]
             try:
                 pred = self.get_predicted_trajectory(
                     y0, t_grid, method=method, rtol=rtol, atol=atol, max_step=max_step
                 )
             except RuntimeError:
                 return nan_out # unstable params early in training => skip point
-            per_batch_mse.append(np.mean((pred - Y_obs[b]) ** 2))
-        if not per_batch_mse:
+            per_traj_mse.append(np.mean((pred - Y_obs[traj]) ** 2))
+        if not per_traj_mse:
             return nan_out
 
-        mean, std = float(np.mean(per_batch_mse)), float(np.std(per_batch_mse))
+        mean, std = float(np.mean(per_traj_mse)), float(np.std(per_traj_mse))
         if return_range:
-            return mean, std, float(np.min(per_batch_mse)), float(np.max(per_batch_mse))
+            return mean, std, float(np.min(per_traj_mse)), float(np.max(per_traj_mse))
         return mean, std
     
 
@@ -694,7 +708,7 @@ class ADMM:
 
     def record_and_check(self,
             iteration_count, 
-            r_primal, r_primal_per_batch, 
+            r_primal, r_primal_per_block, 
             s_dual, 
             eps_pri, eps_dual,
             t_start, conv_count,
@@ -709,21 +723,21 @@ class ADMM:
         '''
         # record per-iteration objectives, residuals and the ρ value used this iteration
         t_res0 = time.perf_counter()
-        obj_per_batch = np.array([self.submodels_obj[b] for b in range(self.num_subproblems)])
+        obj_per_block = np.array([self.submodels_obj[b] for b in range(self.num_blocks)])
         self.residual_history["primal_avg"].append(float(r_primal))
-        self.residual_history["primal_per_batch"].append(r_primal_per_batch.tolist())
+        self.residual_history["primal_per_block"].append(r_primal_per_block.tolist())
         self.residual_history["dual"].append(float(s_dual))
         self.residual_history["rho"].append(float(self.admm_penalty_param))
         self.residual_history["eps_pri"].append(float(eps_pri))
         self.residual_history["eps_dual"].append(float(eps_dual))
-        self.objective_history["obj_per_batch"].append(obj_per_batch.tolist())
+        self.objective_history["obj_per_block"].append(obj_per_block.tolist())
         print(f"Primal residual: {r_primal:.6f} (eps_pri {eps_pri:.6f})")
         print(f"Dual residual: {s_dual:.6f} (eps_dual {eps_dual:.6f})")
         print(f"rho: {self.admm_penalty_param:.4g}")
-        print("Per-subproblem primal residuals: "
-                + np.array2string(r_primal_per_batch, precision=4, max_line_width=np.inf))
-        print("Per-subproblem objective: "
-                + np.array2string(obj_per_batch, precision=4, max_line_width=np.inf))
+        print("Per-block primal residuals: "
+                + np.array2string(r_primal_per_block, precision=4, max_line_width=np.inf))
+        print("Per-block objective: "
+                + np.array2string(obj_per_block, precision=4, max_line_width=np.inf))
         t_start += time.perf_counter() - t_res0  # exclude residual calculation from timer
 
         # Record prediction MSE using the current consensus model,
@@ -780,18 +794,18 @@ class ADMM:
             near_stopping_band: float = 1,
             num_convergence_confirmations: int = 3,
             consensus_aggregator: str = "relaxed", # "mean" | "relaxed"
-            subproblem_warmstart: str = "previous", # "consensus" | "relaxed" | "previous" (it>50 warm start)
+            sub_nlp_warmstart: str = "previous", # "consensus" | "relaxed" | "previous" (it>50 warm start)
             training_clock_budget: float = None,
             mse_eval_options: dict = None,
             mse_eval_every: int = 10  # evaluate + record prediction MSE every N ADMM iterations
     ):
         '''Run the ADMM consensus training loop.'''
-        if subproblem_warmstart not in ("consensus", "relaxed", "previous"):
+        if sub_nlp_warmstart not in ("consensus", "relaxed", "previous"):
             raise ValueError(
-                f"subproblem_warmstart must be 'consensus', 'relaxed' or 'previous'; got '{subproblem_warmstart}'."
+                f"sub_nlp_warmstart must be 'consensus', 'relaxed' or 'previous'; got '{sub_nlp_warmstart}'."
             )
-        if subproblem_warmstart == "relaxed" and consensus_aggregator != "relaxed":
-            print("WARNING: subproblem_warmstart='relaxed' but consensus_aggregator is not "
+        if sub_nlp_warmstart == "relaxed" and consensus_aggregator != "relaxed":
+            print("WARNING: sub_nlp_warmstart='relaxed' but consensus_aggregator is not "
                   "'relaxed' -> relaxed params are not maintained; warm start falls back to "
                   "'previous' (own last solve).")
 
@@ -806,9 +820,9 @@ class ADMM:
                     early_solver_options, late_solver_options, num_early_iterations, iteration_count
                 )
                 if self.use_pool:
-                    self.solve_submodels_parallel(solver_options, iteration_count, subproblem_warmstart)
+                    self.solve_submodels_parallel(solver_options, iteration_count, sub_nlp_warmstart)
                 else:
-                    self.solve_submodels_sequential(solver_options, iteration_count, subproblem_warmstart)
+                    self.solve_submodels_sequential(solver_options, iteration_count, sub_nlp_warmstart)
                 # final 10% of the iteration budget: drop over-relaxation (α -> 1, plain mean consensus)
                 if iteration >= int(0.9 * max_admm_iterations):
                     self.relaxation_alpha = 0.5
@@ -816,7 +830,7 @@ class ADMM:
                     consensus_aggregator, iteration_count
                 )
                 self.update_dual_vars()
-                r_primal, r_primal_per_batch = self.compute_primal_residual()
+                r_primal, r_primal_per_block = self.compute_primal_residual()
                 s_dual = self.compute_dual_residual(old_consensus_Ws, old_consensus_bs)
                 eps_pri = self.update_primal_stopping_condition(
                     admm_abs_tol, admm_rel_tol,
@@ -833,7 +847,7 @@ class ADMM:
 
                 t_start, conv_count, should_break = self.record_and_check(
                     iteration_count, 
-                    r_primal, r_primal_per_batch, 
+                    r_primal, r_primal_per_block, 
                     s_dual, 
                     eps_pri, eps_dual,
                     t_start, conv_count,
