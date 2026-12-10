@@ -1,5 +1,14 @@
 """
-ADMM-based training of collocation-based Neural ODE over B independent trajectories.  
+Sub-NLP of the multi-block ADMM reformulation for training a collocation-based Neural ODE.
+
+The T independent observed trajectories of the target dynamical system are partitioned into B blocks.
+A block is a segment of a single or multiple trajectories, stitched together block-diagonally into
+one sub-NLP. Block b holds S_b trajectories and its own local copy theta_b of the NN parameters,
+which the ADMM consensus penalty pulls towards the consensus parameters theta_bar shared by all blocks.
+This script builds the sub-NLP of ONE block; admm.py builds one per block and runs the ADMM iterations.
+
+The data are passed as one dictionary per trajectory, so trajectories may have different observation times
+and numbers of observations. Every trajectory shares the same time span [0, end_time] and number of collocation nodes.
 """
 import warnings
 import numpy as np 
@@ -13,13 +22,14 @@ from pyomo.common.errors import ApplicationError
 from src.models.simultaneous.barycentric_lagrange_collocation import BarycentricInterpolation
 
 class NODEPyomo:
-    '''
-    Implementation of a base Pyomo model to train collocation-based Neural ODEs using the IPOPT solver. 
-    Additional methods for ADMM-based batched training are implemented.
-    '''
-    def __init__(self, 
-            Y_obs: np.ndarray, 
-            layer_sizes: list, 
+    """
+    Pyomo model of the sub-NLP of one ADMM block (the S_b = num_traj trajectories passed in trajs),
+    solved with IPOPT. With admm_submodel=False the consensus penalty is dropped, leaving a
+    standalone monolithic NLP over those trajectories.
+    """
+    def __init__(self,
+            trajs: list,
+            layer_sizes: list,
             end_time: float,
             state_lower_bound: float, state_upper_bound: float,
             param_lower_bound: float, param_upper_bound: float,
@@ -29,50 +39,105 @@ class NODEPyomo:
             transcription_method: str = 'dc',
             irrdc_param: float = None,
             num_res_eval_nodes: int = None,
-            obs_times: np.ndarray = None,
-            seed: int = None
+            seed: int = None,
+            resample_obs: bool = False,
+            num_colloc_nodes: int = None
     ):
+        '''
+        Args:
+            - trajs: list of S_b trajectory dictionaries of this block, each with
+                'obs_times': (num_obs,) strictly increasing observation times in [0, end_time]
+                'Y_obs':     (num_obs, state_dim) the states observed at those times
+              Other entries are ignored, so the dictionaries of the data loaders can be passed as they are.
+            - end_time: end of the time span [0, end_time], shared by every trajectory.
+            - resample_obs: how the data misfit term is formed (same as node_pyomo_mono.NODEPyomo).
+                False: fit the collocation polynomial to the raw observations positioned at obs_times.
+                       Needs obs_times[0] == 0, because the initial condition is pinned to the first observation.
+                True: interpolate the raw observations with a cubic spline and resample the spline at the collocation nodes.
+                      The initial condition is the spline value at t = 0.
+            - num_colloc_nodes: collocation nodes per trajectory (N), the same for every trajectory. May be left as None only
+                with resample_obs=True when every trajectory has the same number of observations (N is then that number).
+        '''
         self.rng = np.random.default_rng(seed) # if seed = None -> nondeterministic; int -> reproducible
-        if Y_obs.ndim != 3:
-            raise ValueError(
-                f"Y_obs must be 3D (num_traj, num_colloc_nodes, state_dim); got {Y_obs.shape}. "
-                f"A single trajectory should be passed with a leading axis of length 1."
-            )
-        self.num_traj, self.num_colloc_nodes, self.state_dim = Y_obs.shape
-        if self.state_dim > self.num_colloc_nodes:
-            warnings.warn(
-                f"Y_obs should be structured such that each row represents a new collocation point."
-            )
+
+        '''DESIGN CHOICE: the data are per-trajectory dictionaries, so trajectories may differ in their observation times and
+        number of observations. Every trajectory shares the time span [0, end_time] and the node count N, so one collocation
+        grid and one D_colloc (and one set of IRR-DC matrices) serve all of them. Only obs_times, Y_obs, num_obs_per_traj,
+        L_obs and Y_ref are held per trajectory (as lists, indexed by trajectory).'''
+        self.trajs = trajs
+        self.num_traj = len(trajs)
+        if self.num_traj == 0:
+            raise ValueError("trajs is empty.")
+        self.obs_times = [np.asarray(tr['obs_times'], dtype=float) for tr in trajs] # per trajectory: (num_obs,)
+        self.Y_obs = [np.asarray(tr['Y_obs'], dtype=float) for tr in trajs]         # per trajectory: (num_obs, D)
+        self.num_obs_per_traj = [Y.shape[0] for Y in self.Y_obs]                    # per trajectory: number of observations
+        self.state_dim = self.Y_obs[0].shape[-1]
         self.end_time = end_time
+        tol = 1e-9 * max(1.0, abs(self.end_time)) # absorbs rounding in how obs_times / end_time were computed
+        for traj in range(self.num_traj):
+            Y, t = self.Y_obs[traj], self.obs_times[traj]
+            if Y.ndim != 2 or Y.shape[1] != self.state_dim:
+                raise ValueError(f"trajectory {traj}: Y_obs must be 2D (num_obs, {self.state_dim}); got {Y.shape}.")
+            if t.ndim != 1 or t.shape[0] != Y.shape[0]:
+                raise ValueError(f"trajectory {traj}: obs_times length must match the number of rows of Y_obs.")
+            if self.state_dim > Y.shape[0]:
+                warnings.warn("Y_obs should be structured such that each row represents an observation time.")
+            if np.any(np.diff(t) <= 0) or t[0] < -tol or t[-1] > self.end_time + tol:
+                raise ValueError(
+                    f"trajectory {traj}: obs_times must be strictly increasing and lie inside [0, end_time] = [0, {self.end_time}]; "
+                    f"got values from {t.min()} to {t.max()}."
+                )
         if transcription_method == 'irrdc' and self.num_traj > 1:
             raise ValueError(
-                "Multi-trajectory subproblems (num_traj > 1) are only supported for "
+                "Multi-trajectory blocks (num_traj > 1) are only supported for "
                 "transcription_method='dc'; got 'irrdc'."
             )
+
+        self.resample_obs = resample_obs
+        if num_colloc_nodes is not None:
+            self.num_colloc_nodes = num_colloc_nodes
+        elif resample_obs and len(set(self.num_obs_per_traj)) == 1:
+            self.num_colloc_nodes = self.num_obs_per_traj[0] # one collocation node per observation
+        else:
+            raise ValueError(
+                "num_colloc_nodes must be specified when resample_obs=False, or when the trajectories have different numbers of observations."
+            )
+
+        # initialise the collocation grid shared by every trajectory
         bary = BarycentricInterpolation(
             0, self.end_time,
             self.num_colloc_nodes,
             transcription_method=transcription_method,
             num_res_eval_nodes=num_res_eval_nodes
         )
-        self.colloc_grid = bary.colloc_grid # (num_colloc_nodes,)
+        self.colloc_grid = bary.colloc_grid # (N,) colloc_grid[0] == 0
         self.bary_ws = bary.bary_ws
-        self.D_colloc = bary.D_colloc # (num_colloc_nodes, num_colloc_nodes) local block
-        self.total_nodes = self.num_traj * self.num_colloc_nodes
+        self.D_colloc = bary.D_colloc # (N, N) local differentiation matrix
+        self.total_colloc_nodes = self.num_traj * self.num_colloc_nodes
 
-        # Align each trajectory onto the collocation grid (if obs_times given), then stack the
-        # trajectories (total_nodes, state_dim) array indexed by a global node index
-        # (num_traj=1 recovers the single-trajectory 2D behaviour).
-        if obs_times is not None:
-            obs_times = np.asarray(obs_times)
-            if obs_times.shape[0] != self.num_colloc_nodes:
-                raise ValueError("obs_times length must match the number of Y_obs collocation nodes.")
-            Y_seg = np.empty((self.num_traj, self.num_colloc_nodes, self.state_dim), dtype=float)
-            for s in range(self.num_traj):
-                Y_seg[s] = CubicSpline(obs_times, Y_obs[s], axis=0)(self.colloc_grid)
+        '''DESIGN CHOICE: Y_star (and its initial guess Y_init) is one array stacked over the block's trajectories, (total_colloc_nodes, state_dim).
+        A single trajectory 'traj' owns the N consecutive rows starting at traj * N.
+        Each trajectory keeps its own variables; stacking is only bookkeeping'''
+        if self.resample_obs:
+            # per trajectory: (N, D) - reference data for the misfit: the observations resampled onto the collocation nodes
+            self.Y_ref = [CubicSpline(self.obs_times[traj], self.Y_obs[traj], axis=0)(self.colloc_grid) for traj in range(self.num_traj)]
+            self.Y_init = np.vstack(self.Y_ref) # (total_colloc_nodes, D) - initial guess for Y_star
         else:
-            Y_seg = np.asarray(Y_obs, dtype=float)
-        self.Y_obs = Y_seg.reshape(self.total_nodes, self.state_dim)
+            for traj in range(self.num_traj):
+                if self.obs_times[traj][0] != self.colloc_grid[0]:
+                    raise ValueError(
+                        f"trajectory {traj}: with resample_obs=False the first observation must be at t = {self.colloc_grid[0]} "
+                        f"(the initial condition is pinned to it); got obs_times[0] = {self.obs_times[traj][0]}."
+                    )
+            # per trajectory: (num_obs, N) - values of the trajectory's collocation polynomial at its obs_times
+            self.L_obs = [bary.compute_obs_eval_matrix(t) for t in self.obs_times]
+            self.Y_ref = self.Y_obs # per trajectory: (num_obs, D) - reference data for the misfit: the raw observations, at obs_times
+            # Initial guess: piecewise-linear interpolation of the observations onto the nodes.
+            self.Y_init = np.empty((self.total_colloc_nodes, self.state_dim), dtype=float)
+            for traj in range(self.num_traj):
+                for d in range(self.state_dim):
+                    self.Y_init[traj * self.num_colloc_nodes:(traj + 1) * self.num_colloc_nodes, d] = np.interp(self.colloc_grid, self.obs_times[traj], self.Y_obs[traj][:, d])
+        self.y0 = np.array([Y[0] for Y in self.Y_ref]) # (S_b, D) - value each trajectory's first node is pinned to
 
         self.layer_sizes = layer_sizes
         self.model = pyo.ConcreteModel()
@@ -137,34 +202,50 @@ class NODEPyomo:
         return init_rule
     
     def initialise_Y_star(self):
-        '''Initialisation of the approximate state trajectory Y_star as a pyomo Var using smooth data.'''
+        '''Initialisation of the approximate state trajectory Y_star as a pyomo Var: the data on the
+        collocation nodes, by cubic spline (resample_obs=True) or linear interpolation (False).'''
         def init_rule(model, m, d):
-            return self.Y_obs[m-1, d-1] # self.Y_obs is a 0-indexed ndarray
+            return self.Y_init[m-1, d-1] # self.Y_init is a 0-indexed ndarray
         return init_rule
-    
+
     def dc_objective_rule(self, model):
         '''
         Returns the DC objective function as a pyomo expression -
-        sum_s (1/N) * ||Y_star_s - Y_obs_s||_F^2 + T_s * Λ * ||θ||_2^2 [+ ADMM consensus penalty].
+        sum_{t in block b} misfit_t + S_b * ν * ||θ_b||_2^2 [+ ADMM consensus penalty], with the per-trajectory misfit
+            resample_obs=False: (1/n_obs,t) sum_i ||y~_t(s_i) - y_ref,t,i||^2, y~_t(s_i) = L_obs[t][i] . Y_star_t  (s_i = obs_times[t][i])
+            resample_obs=True:  (1/N) ||Y_star_t - Y_ref,t||_F^2  (node by node)
+        n_obs,t, the observation times and L_obs are those of trajectory t (num_obs_per_traj[traj], obs_times[traj], L_obs[traj]).
+        Y_ref is the reference data: the raw observations (False) or the observations resampled onto the nodes (True).
+        The two coincide when every observation time is a collocation node.
 
-        The misfit is the per-trajectory DC misfit (1/N)||.||_F^2 summed over the T_s = num_traj
-        trajectories stitched block-diagonally into this subproblem (num_traj=1 recovers the
-        single-trajectory objective). The L2 term is weighted by T_s so the S subproblem
-        regularisers sum to B*Λ*||θ||^2 at consensus, matching the monolithic objective (which
-        carries Λ*||θ||^2 per trajectory). For an ADMM submodel the consensus penalty
-        (ρ/2) * ||θ - θ_consensus + (1/ρ) * λ||_2^2 is added.
+        The misfit is summed over the S_b = num_traj trajectories stitched block-diagonally into
+        this block (num_traj=1 recovers the single-trajectory objective). The L2 term is weighted
+        by S_b so the B block regularisers sum to T*ν*||θ||^2 at consensus, matching the monolithic
+        objective (which carries ν*||θ||^2 per trajectory). For an ADMM submodel the consensus
+        penalty (ρ/2) * ||θ_b - θ_bar + (1/ρ) * λ_b||_2^2 is added (θ_bar: consensus parameters,
+        λ_b: this block's dual variables).
         '''
         N = self.num_colloc_nodes
-        # MSE term: sum over trajectories of (1/N) * ||Y_star_s - Y_obs_s||_F^2
-        mse = sum(
-            (1 / N) * sum(
-                (model.Y_star[s0 * N + n, d] - self.Y_obs[s0 * N + n - 1, d-1])**2
-                for n in model.nloc
-                for d in model.d
+        if self.resample_obs:
+            mse = sum(
+                (1 / N) * sum(
+                    (model.Y_star[traj * N + n, d] - self.Y_ref[traj][n-1, d-1])**2
+                    for n in model.nloc
+                    for d in model.d
+                )
+                for traj in range(self.num_traj)
             )
-            for s0 in range(self.num_traj)
-        )
-        # Reg L2 norm term: T_s * Λ * ||Θ||_2^2 (one Λ per trajectory in the subproblem)
+        else:
+            mse = sum(
+                (1 / self.num_obs_per_traj[traj]) * sum(
+                    (sum(self.L_obs[traj][i, j-1] * model.Y_star[traj * N + j, d] for j in model.nloc if self.L_obs[traj][i, j-1] != 0.0)
+                     - self.Y_ref[traj][i, d-1])**2
+                    for i in range(self.num_obs_per_traj[traj])
+                    for d in model.d
+                )
+                for traj in range(self.num_traj)
+            )
+        # Reg L2 norm term: S_b * ν * ||θ_b||_2^2 (one ν per trajectory in the block)
         l2_norm = sum(
             model.Ws[l].W[i, j]**2
             for l in model.l
@@ -178,7 +259,7 @@ class NODEPyomo:
         reg_mse = mse + self.num_traj * self.l2_reg_param * l2_norm
 
         if self.admm_submodel:
-            # ADMM consensus penalty term: (ρ/2) * ||θ - θ_consensus + (1/ρ) * λ||_2^2
+            # ADMM consensus penalty term: (ρ/2) * ||θ_b - θ_bar + (1/ρ) * λ_b||_2^2
             consensus_penalty = (model.admm_penalty_param / 2) * (sum(
                 (model.Ws[l].W[i, j] - model.consensus_Ws[l].W[i, j] + (1 / model.admm_penalty_param) * model.dual_var_Ws[l].W[i, j])**2
                 for l in model.l
@@ -210,7 +291,7 @@ class NODEPyomo:
 
         # ------------ SETS ------------
         self.model.l = pyo.RangeSet(len(self.layer_sizes) - 1) # [1:len(self.layer_sizes)-1] as for n layers, have n-1 W matrices/b vectors
-        self.model.n = pyo.RangeSet(self.total_nodes)          # ALL collocation nodes across every trajectory
+        self.model.n = pyo.RangeSet(self.total_colloc_nodes)          # ALL collocation nodes across every trajectory of the block
         self.model.nloc = pyo.RangeSet(self.num_colloc_nodes)  # local node index within a trajectory
         self.model.d = pyo.RangeSet(self.state_dim)
         self.model.m = pyo.RangeSet(self.num_res_eval_nodes) if self.transcription_method == 'irrdc' else None
@@ -244,18 +325,18 @@ class NODEPyomo:
                 bounds=(self.param_lower_bound, self.param_upper_bound)
             )
 
-        #------ INITIAL CONDITION CONSTRAINTS (one per trajectory) ------
-        # Each trajectory's first node (global index offset+1, offset = s0*N) is pinned to that
-        # trajectory's initial condition.
+        #------ INITIAL CONDITION CONSTRAINTS (one per trajectory of the block) ------
+        # Each trajectory's first node (global index offset+1, offset = traj*N) is pinned to that trajectory's
+        # initial condition self.y0[traj]: the first observation, or the spline value at t=0 if resample_obs.
         self.model.initial_condition = pyo.ConstraintList()
-        for s0 in range(self.num_traj):
-            offset = s0 * self.num_colloc_nodes
+        for traj in range(self.num_traj):
+            offset = traj * self.num_colloc_nodes
             for d in self.model.d:
-                self.model.initial_condition.add(self.model.Y_star[offset + 1, d] == self.Y_obs[offset, d-1])
+                self.model.initial_condition.add(self.model.Y_star[offset + 1, d] == float(self.y0[traj, d-1]))
 
         # --------- COLLOCATION CONSTRAINT --------
-        # Local (per-trajectory) collocation differentiation block as a pyomo Param (N x N); it is
-        # the diagonal block repeated for every trajectory in the block-diagonal operator.
+        # Local (per-trajectory) collocation differentiation matrix as a pyomo Param (N x N); it is
+        # repeated for every trajectory of the block in the block-diagonal operator.
         self.model.D_colloc = pyo.Param(
             self.model.nloc,
             self.model.nloc,
@@ -266,9 +347,9 @@ class NODEPyomo:
         # Define LHS of ODE_colloc (dY_star/dt) as matrix of pyomo expressions -- BLOCK DIAGONAL:
         # the derivative at a global node uses ONLY its own trajectory's nodes.
         def ode_lhs_colloc_rule(model, g, d):
-            s0 = (g - 1) // self.num_colloc_nodes      # trajectory (0-indexed)
+            traj = (g - 1) // self.num_colloc_nodes      # trajectory (0-indexed)
             nloc = (g - 1) % self.num_colloc_nodes + 1 # local node within the trajectory (1-indexed)
-            offset = s0 * self.num_colloc_nodes
+            offset = traj * self.num_colloc_nodes
             return sum(self.model.Y_star[offset + j, d] * self.model.D_colloc[nloc, j] for j in model.nloc)
         self.model.ode_lhs_colloc = pyo.Expression(
             self.model.n,
@@ -277,7 +358,7 @@ class NODEPyomo:
         )
 
         # Compute output of NN for collocation points as a ndarray of Pyomo expressions
-        nn_output_colloc = self.nn_feedforward_pyo(self.model.Y_star, self.total_nodes) # (total_nodes, state_dim) ndarray of pyomo expressions
+        nn_output_colloc = self.nn_feedforward_pyo(self.model.Y_star, self.total_colloc_nodes) # (total_colloc_nodes, state_dim) ndarray of pyomo expressions
 
         #----- INTEGRATED RESIDUAL OBJECTIVE -------
         if self.transcription_method == 'irrdc':
@@ -373,10 +454,10 @@ class NODEPyomo:
             self.model.obj = pyo.Objective(rule=lambda m: self.irrdc_objective_rule(m, nn_output_res), sense=pyo.minimize)
 
     def build_constraints(self, nn_output_colloc):
-        # Define ODE equality constraint: dY_star/dt = NN(Y_star), block-diagonal over trajectories.
+        # Define ODE equality constraint: dY_star/dt = NN(Y_star), block-diagonal over the block's trajectories.
         # Skip each trajectory's first node (its initial condition is already enforced).
         self.model.ode = pyo.ConstraintList()
-        for g in range(1, self.total_nodes + 1):
+        for g in range(1, self.total_colloc_nodes + 1):
             if (g - 1) % self.num_colloc_nodes == 0:
                 continue # first node of a trajectory -> initial condition, skip
             for d in self.model.d:
@@ -429,8 +510,9 @@ class NODEPyomo:
         
         # Every key in solver_options is forwarded to IPOPT (max_iter, tol, acceptable_*, mu_init, ...);
         # a misspelt key makes IPOPT fail loudly. Everything else (linear_solver, nlp scaling,
-        # mu_strategy, print_level, HSL lib, ...) is read from the option file in the repo root
-        # (CNODE/ipopt.opt) - don't also set a solver_options key there.
+        # mu_strategy, HSL lib, ...) is read from the option file in the repo root
+        # (CNODE/ipopt.opt) - don't also set a solver_options key there: the file's value would win.
+        # print_level is not in the file; the solve below is run with tee=False, so no log is shown either way.
         for key, value in solver_options.items():
             solver.options[key] = value
         repo_root = Path(__file__).resolve().parents[3]  # .../CNODE
@@ -487,7 +569,7 @@ class NODEPyomo:
             # No usable solution: the submodel keeps its warm-start (consensus) params
             # for this ADMM iteration rather than aborting the run.
             print("Submodel solve returned no usable solution "
-                  "(status={}, termination={}); keeping warm-start params for this batch.".format(
+                  "(status={}, termination={}); keeping warm-start params for this block.".format(
                       status, termination))
 
     

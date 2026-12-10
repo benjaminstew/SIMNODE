@@ -1,85 +1,78 @@
+"""
+Loader for the CSVs written by vdpo_generate.py, which writes a noisy training file and a noise-free test file.
+
+    train_trajs = load_vdpo_trajectories(train_csv_path)  # one dict per trajectory
+    test_trajs = load_vdpo_trajectories(test_csv_path)
+
+These lists are what the core training script takes (experiments/training.py: run_training(method, train_trajs,
+test_trajs, settings)). The knotted model does not read them directly: knotting.build_knotted_trajectories() turns
+each into the dictionaries it is built from and scored on, which the core does for you.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
 import numpy as np
-from scipy.integrate import solve_ivp
-from src.models.simultaneous.barycentric_lagrange_collocation import BarycentricInterpolation
+import pandas as pd
 
-class VanDerPolOscillator:
+from src.models.simultaneous.knotting import build_knotted_trajectories, summarise_phases
+
+STATE_VARS = ['u', 'v']
+JUMP_STATE_IDX = STATE_VARS.index('v')  # the state that a kick is added to
+
+
+def load_vdpo_trajectories(source: str | Path | pd.DataFrame, traj_ids: list[int | str] | None = None) -> list[dict]:
     """
-    The forced Van der Pol oscillator - a 2D system represented by a
-    second-order ODE, which can be split into two first-order ODEs. The ODE describes 
-    a system with nonlinear damping of degree μ. 
-    If μ = 0 the system is linear and undamped, and we have a simple harmonic oscillator.
-    TIME INVARIANT STATE REPRESENTATION ONLY.
+    Read a VDPO CSV (or its DataFrame) into one dict per trajectory.
+
+    Args:
+        source: path to the CSV, or the DataFrame itself
+        traj_ids: trajectories to load, as ints (5) or their CSV labels ('Batch_5'); default: all, in file order
+
+    Returns:
+        list of dicts, one per trajectory, each with
+            'traj_id':      the trajectory's label in the CSV's 'Batch' column, e.g. 'Batch_5'
+            'obs_times':    (n,) observation times, ascending
+            'Y_obs':        (n, 2) observed (u, v) at those times
+            'feed_times':   (K,) state-jump (kick) times, ascending (K = 0 if the file has none)
+            'feed_amounts': (K,) kick a_k added to v at each of them
+
+    The 'feed_*' names are the ones knotting.py reads: every state jump becomes a (hard) knot of the knotted model.
     """
-    def __init__(self, mu=1.0, external_force=1.0, angular_freq=1.0, u_0=0.0, v_0=1.0):
-        self.mu = mu # nonlinearity/damping parameter
-        self.external_force = external_force # external periodic force parameter
-        self.angular_freq = angular_freq
-        self.u_0 = u_0 # initial displacement
-        self.v_0 = v_0 # initial velocity
+    df = source if isinstance(source, pd.DataFrame) else pd.read_csv(source)
+    if traj_ids is None:
+        names = list(dict.fromkeys(df['Batch']))  # unique, in file order
+    else:
+        # accept 5, '5' or 'Batch_5'
+        names = [i if isinstance(i, str) and not i.isdigit() else f"Batch_{i}" for i in traj_ids]
 
-    def get_initial_state(self):
-        '''
-        Returns the initial state vector of shape (2, ) containing the
-        initial displacement (u_0) and initial velocity (v_0).
-        '''
-        return np.array([self.u_0, self.v_0], dtype=np.float32)
+    trajs = []
+    for name in names:
+        rows = df[df['Batch'] == name].sort_values('Time')
+        if rows.empty:
+            raise ValueError(f"No rows for trajectory {name!r}.")
+        obs = rows[rows['u'].notna()]
+        kicks = rows[rows['Kick'].notna()]
+        trajs.append({
+            'traj_id': name,
+            'obs_times': obs['Time'].to_numpy(dtype=float),
+            'Y_obs': obs[STATE_VARS].to_numpy(dtype=float),
+            'feed_times': kicks['Time'].to_numpy(dtype=float),
+            'feed_amounts': kicks['Kick'].to_numpy(dtype=float),
+        })
+    return trajs
 
-    def get_dynamics(self, t, y):
-        '''The sequential solver calls this method at each time step t to update y.'''
-        u = y[0]
-        v = y[1]
-        dudt = v
-        dvdt = self.mu * (1 - u**2) * v - u + self.external_force * np.cos(self.angular_freq * t)
 
-        return np.array([dudt, dvdt], dtype=np.float32)
-    
-def create_vdpo_dataset(num_nodes, end_time, add_noise=True, noise_sd=None): 
-    '''
-    Computes single trajectory of VDPO state over [0, end_time] and splits into 50/50 train set and test set.
-    
-    Train grid: chebyshev 2nd kind nodes on [0, end_time/2] (for collocation).
-    Test grid: chebyshev 2nd kind nodes on [end_time/2, end_time] (for evaluation).
-    
-    The IVP is solved on the joint (sorted) grid so that train and test trajectories are consistent 
-    (same continuous solution). 
-    '''
-    if num_nodes % 2 != 0 or end_time % 2 != 0:
-        raise ValueError("num_nodes and end_time must be even so train/test splits are the same size.")
-    half_nodes = num_nodes // 2
-    half_time = end_time // 2
-
-    #1. Create the system 
-    system = VanDerPolOscillator()
-
-    #2. Build train and test grids 
-    train_interpol = BarycentricInterpolation(0, half_time, half_nodes)
-    test_interpol  = BarycentricInterpolation(half_time, end_time, half_nodes)
-    train_grid = train_interpol.colloc_grid # (half_nodes, )
-    test_grid  = test_interpol.colloc_grid # (half_nodes, )
-
-    #3. Merge into a single strictly-increasing grid and solve the IVP once
-    full_grid = np.unique(np.concatenate([train_grid, test_grid]))  # sorted + deduplicated
-    y_0 = system.get_initial_state()
-    solution = solve_ivp(
-        fun=system.get_dynamics,
-        t_span=(full_grid[0], full_grid[-1]),
-        y0=y_0,
-        t_eval=full_grid,
-        method='RK45'
-    )
-    full_trajectory = solution.y.T # (num_nodes, state_dim)
-    full_smooth_trajectory = full_trajectory.copy()
-
-    #4. Extract train/test rows by matching grid values
-    train_idx = np.isin(full_grid, train_grid)
-    test_idx  = np.isin(full_grid, test_grid)
-    train_trajectory = full_trajectory[train_idx, :] # (half_nodes, state_dim)
-    train_smooth_trajectory = full_smooth_trajectory[train_idx, :]
-    test_trajectory = full_trajectory[test_idx, :] # (half_nodes, state_dim)
-
-    #5. Add Gaussian noise to training data only
-    if add_noise and noise_sd is not None and noise_sd > 0:
-        noise = np.random.randn(*train_trajectory.shape).astype(np.float32) * float(noise_sd)
-        train_trajectory += noise
-
-    return train_interpol, train_grid, train_trajectory, test_interpol, test_grid, test_trajectory, full_grid, full_smooth_trajectory, train_smooth_trajectory
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--csv', required=True)
+    parser.add_argument('--trajs', '--batches', dest='trajs', nargs='*', default=None,
+                        help="Trajectories to load, e.g. 5 3 Batch_7 (default: all). --batches is kept as an alias.")
+    parser.add_argument('--min_colloc_nodes', type=int, default=3, help="Collocation nodes every phase gets (see knotting.py).")
+    parser.add_argument('--colloc_node_density', type=float, default=0.0, help="Extra collocation nodes per unit time of a phase.")
+    args = parser.parse_args()
+    trajs = load_vdpo_trajectories(args.csv, args.trajs)
+    knotted_trajs = build_knotted_trajectories(trajs, args.min_colloc_nodes, args.colloc_node_density)
+    print(summarise_phases(knotted_trajs))
+    print(f"{len(trajs)} trajectories, {sum(len(tr['phases']) for tr in knotted_trajs)} phases")
