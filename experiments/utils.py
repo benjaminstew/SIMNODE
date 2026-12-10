@@ -57,6 +57,18 @@ def load_results(path) -> dict:
         return json.load(f)
 
 
+def write_ipopt_log_markdown(ipopt_log_path, md_path, title: str, details: dict) -> None:
+    """Save the plain-text log that IPOPT wrote to ipopt_log_path (its 'output_file' option) as a Markdown file:
+    a title, one line per entry of details, then the log in a code block (parent folders are created)."""
+    ipopt_log_path, md_path = Path(ipopt_log_path), Path(md_path)
+    log = ipopt_log_path.read_text().strip("\n") if ipopt_log_path.exists() else ""
+    lines = [f"# {title}", ""]
+    lines += [f"- **{key}:** {value}" for key, value in details.items()]
+    lines += ["", "## IPOPT output", "", "```text", log or "(IPOPT wrote no log: the solve did not start)", "```", ""]
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text("\n".join(lines))
+
+
 # ------------------------------ trained network ------------------------------- #
 
 class TrainedNODE(KnottedNODEPyomo):

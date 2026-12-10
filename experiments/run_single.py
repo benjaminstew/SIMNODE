@@ -3,6 +3,8 @@ One training run: train one model on a benchmark's training file and score it on
 
 Loads the two CSVs with the benchmark's loader, optionally picks a random subset of each, calls the core
 (training.run_training) once, and writes the result, the settings and the chosen trajectories to one JSON file.
+For a monolithic solve (mono, knotted_mono) the full IPOPT log is also saved, as a Markdown file with the results
+file's name (<name>.md) in the benchmark's results folder (data/<benchmark folder>/results/).
 
 --method chooses the model (see training.py): mono | knotted_mono | admm | seq.
 Settings left out take the benchmark's defaults (benchmarks.py) or the core's (training.default_settings).
@@ -20,11 +22,13 @@ Examples (run from the repo root):
         --results_path data/fedbatch_reactor/results/mono.json --num_train 10 --num_test 10
 """
 import argparse
+import os
+import tempfile
 from pathlib import Path
 
 from experiments.benchmarks import BENCHMARKS, get_benchmark
 from experiments.training import METHODS, default_settings, run_training
-from experiments.utils import choose_trajs, save_results
+from experiments.utils import choose_trajs, save_results, write_ipopt_log_markdown
 
 
 def main():
@@ -107,14 +111,39 @@ def main():
     if args.seq_num_epochs is not None:
         settings['seq']['num_epochs'] = args.seq_num_epochs
 
+    # ---------------- IPOPT log of a monolithic solve ----------------
+    # IPOPT writes its own log (what print_level 5 shows on screen) to a file. It cannot take a path with a space in
+    # it, so it writes to a temporary file, which is saved as Markdown in the benchmark's results folder after the run.
+    ipopt_log, ipopt_log_md = None, None
+    if args.method in ('mono', 'knotted_mono'):
+        ipopt_log_md = benchmark.results_dir / f"{args.results_path.stem}.md"
+        fd, ipopt_log = tempfile.mkstemp(suffix=".log")
+        os.close(fd)
+
     # ---------------- train and save ----------------
-    run = run_training(args.method, train_trajs, test_trajs, settings)
+    log_options = {} if ipopt_log is None else {'output_file': ipopt_log, 'file_print_level': 5}
+    run = run_training(args.method, train_trajs, test_trajs,
+                       {**settings, 'ipopt_options': {**settings['ipopt_options'], **log_options}})
     results = {
-        "config": {**{k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}, "settings": settings},
+        "config": {**{k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}, "settings": settings,
+                   "ipopt_log_path": None if ipopt_log_md is None else str(ipopt_log_md)},
         "train_trajs": train_names, "test_trajs": test_names,
         "run": run,
     }
     save_results(args.results_path, results)
+    if ipopt_log is not None:
+        mses, info = run['final_mses'], run['solve_info'] or {}
+        write_ipopt_log_markdown(ipopt_log, ipopt_log_md, title=f"IPOPT log: {args.results_path.stem}", details={
+            "Benchmark": benchmark.name,
+            "Model": f"{run['label']} (`{args.method}`), network {settings['layer_sizes']}, model_init_seed {args.model_init_seed}",
+            "Training data": f"{len(train_trajs)} trajectories from `{args.train_data_path}`",
+            "Test data": f"{len(test_trajs)} trajectories from `{args.test_data_path}`",
+            "Results file": f"`{args.results_path}`",
+            "Collocation grid": f"{run['num_nodes_total']} nodes in {run['num_phases']} phases",
+            "Outcome": f"{info.get('termination_condition', '-')} after {run['train_runtime_s']:.1f} s",
+            "Rollout MSE": f"train {mses['train']:.3e}, test {mses['test']:.3e}",
+        })
+        os.remove(ipopt_log)
 
     # ---------------- summary ----------------
     mses, info = run['final_mses'], run['solve_info'] or {}
@@ -128,6 +157,8 @@ def main():
           f"{fmt(mses['train'], 15, '.3e')}{fmt(mses['test'], 15, '.3e')}{fmt(mses['test_std'], 12, '.2e')}{fmt(mses['test_max'], 12, '.2e')}")
     print("=" * 100)
     print(f"Saved {args.results_path}")
+    if ipopt_log_md is not None:
+        print(f"Saved IPOPT log {ipopt_log_md}")
 
 
 if __name__ == "__main__":
