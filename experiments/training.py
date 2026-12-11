@@ -6,7 +6,8 @@ Core training script: trains a single neural ODE model on a given set of traject
 
 method chooses the model:
     'mono'          monolithic collocation model (node_pyomo_mono.py): one polynomial per trajectory
-    'knotted_mono'  monolithic collocation model with a hard knot at every known state jump (node_pyomo_mono_knotting.py)
+    'knotted_mono'  monolithic collocation model with a knot at every known state jump (node_pyomo_mono_knotting.py):
+                    a hard constraint, or a penalty in the objective (settings 'knot_type', 'knot_penalty_param')
     'admm'          ADMM consensus collocation model (admm.py)
     'seq'           sequential neural ODE baseline (node_torch_multitraj.py)
 
@@ -61,6 +62,9 @@ def default_settings(benchmark) -> dict:
         'colloc_node_density': benchmark.colloc_node_density,
         'num_colloc_nodes': None,      # 'mono', 'admm': nodes per trajectory; None -> the node rule
         'resample_obs': False,         # 'mono', 'admm': True -> cubic-spline resample the observations onto the nodes (one node per observation unless num_colloc_nodes is set)
+        # 'knotted_mono': how the knot condition x+ = x- + a e_jump at every known state jump enters the NLP
+        'knot_type': 'constraint',     # 'constraint' (hard knot: an equality constraint) | 'penalty' (soft knot: no constraint, a penalty in the objective)
+        'knot_penalty_param': 0.1,     # knot_type 'penalty': the objective gains knot_penalty_param * sum_knots ||x+ - x- - a e_jump||^2
         # IPOPT options of the monolithic solves ('mono', 'knotted_mono')
         'ipopt_options': {'max_iter': 3000, 'tol': 1e-8, 'acceptable_tol': 1e-7, 'acceptable_iter': 15, 'print_level': 5},
 
@@ -129,6 +133,8 @@ def run_training(method: str, train_trajs: list[dict], test_trajs: list[dict], s
             'method', 'label'
             'jumps_in_rollout':  whether the known state jumps were applied when scoring (and so should be when plotting)
             'num_nodes_total', 'num_phases':  size of the collocation grid
+            'knot_gap_rms':      'knotted_mono': RMS over knots and states of x+ - x- - a e_jump in the solution (zero for
+                                 hard knots; the remaining gaps of soft knots). None if the data have no state jump.
             'build_time_s', 'train_runtime_s'
             'solve_info':        IPOPT status of a monolithic solve
             'final_mses':        {'train', 'train_std', 'train_min', 'train_max', 'test', 'test_std', 'test_min', 'test_max'}:
@@ -146,6 +152,10 @@ def run_training(method: str, train_trajs: list[dict], test_trajs: list[dict], s
         raise ValueError(f"transcription_method must be 'dc' or 'irrdc'; got {s['transcription_method']!r}.")
     if s['transcription_method'] == 'irrdc' and method != 'seq' and (s['irrdc_param'] is None or s['num_res_eval_nodes'] is None):
         raise ValueError("transcription_method='irrdc' requires both irrdc_param and num_res_eval_nodes.")
+    if s['knot_type'] not in ('constraint', 'penalty'):
+        raise ValueError(f"knot_type must be 'constraint' or 'penalty'; got {s['knot_type']!r}.")
+    if method == 'knotted_mono' and s['knot_type'] == 'penalty' and not (s['knot_penalty_param'] is not None and s['knot_penalty_param'] > 0):
+        raise ValueError(f"knot_type='penalty' requires knot_penalty_param > 0; got {s['knot_penalty_param']!r}.")
     if s['eval_opts'].get('max_step') is None:
         s['eval_opts']['max_step'] = float(np.min(np.diff(train_trajs[0]['obs_times'])))
     end_time = float(max(tr['obs_times'][-1] for tr in train_trajs))  # time span [0, end_time], shared by every trajectory
@@ -154,7 +164,7 @@ def run_training(method: str, train_trajs: list[dict], test_trajs: list[dict], s
           f"network {s['layer_sizes']}\n{'=' * 80}")
     result = {
         'method': method, 'label': METHOD_LABELS[method], 'jumps_in_rollout': False,
-        'num_nodes_total': None, 'num_phases': None, 'build_time_s': None, 'train_runtime_s': None, 'solve_info': None,
+        'num_nodes_total': None, 'num_phases': None, 'knot_gap_rms': None, 'build_time_s': None, 'train_runtime_s': None, 'solve_info': None,
         'final_mses': None, 'mse_history': None, 'residual_history': None, 'objective_history': None, 'block_sizes': None,
         'eval_opts': s['eval_opts'], 'trained_params': None,
     }
@@ -250,13 +260,19 @@ def _train_knotted_mono(train_trajs, test_trajs, end_time, s) -> dict:
     nodes_per_phase = [ph['num_colloc_nodes'] for tr in knotted_trajs for ph in tr['phases']]
     print(summarise_phases(knotted_trajs))
     print(f"{len(nodes_per_phase)} phases, {sum(nodes_per_phase)} nodes ({min(nodes_per_phase)} to {max(nodes_per_phase)} per phase); "
-          f"a hard knot at every known state jump.")
+          + ("a hard knot (equality constraint) at every known state jump." if s['knot_type'] == 'constraint' else
+             f"a soft knot (penalty, weight {s['knot_penalty_param']:g}) at every known state jump."))
     t0 = time.perf_counter()
-    model = KnottedNODEPyomo(knotted_trajs, jump_state_idx=s['jump_state_idx'], **_collocation_args(s))
+    model = KnottedNODEPyomo(knotted_trajs, jump_state_idx=s['jump_state_idx'], knot_type=s['knot_type'],
+                             knot_penalty_param=s['knot_penalty_param'], **_collocation_args(s))
     # the test set in the form the knotted model reads (its node counts are not used)
     knotted_test_trajs = build_knotted_trajectories(test_trajs, s['min_colloc_nodes'], s['colloc_node_density'])
     out = _solve_and_score(model, knotted_trajs, knotted_test_trajs, s, time.perf_counter() - t0)
-    return {**out, 'num_phases': int(model.num_phases), 'jumps_in_rollout': True}
+    gaps = model.get_knot_gaps()  # x+ - x- - a e_jump at every knot of the solution
+    knot_gap_rms = float(np.sqrt(np.mean(gaps ** 2))) if gaps.size else None
+    if knot_gap_rms is not None:
+        print(f"Knot gaps of the solution ({s['knot_type']}): RMS {knot_gap_rms:.3e}, max {np.abs(gaps).max():.3e} over {len(gaps)} knots.")
+    return {**out, 'num_phases': int(model.num_phases), 'knot_gap_rms': knot_gap_rms, 'jumps_in_rollout': True}
 
 def _train_admm(train_trajs, test_trajs, end_time, s) -> dict:
     from src.models.simultaneous.admm import ADMM  # imported here: only this method needs the worker pool

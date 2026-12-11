@@ -12,6 +12,7 @@ Experiments are run from the repo root with the scripts in experiments/:
 - `python -m experiments.run_single`: one training run of one model.
 - `python -m experiments.run_scaling_sweep`: training-set size sweep with repeats, over several models.
 - `python -m experiments.plot_predictions`: predictions of a trained model against test trajectories.
+- `python -m experiments.plot_test_mse_vs_params`: final test MSE against the number of network parameters, one point per results file.
 
 Each benchmark folder under data/ holds only its system, data generator, loader and data. 
 

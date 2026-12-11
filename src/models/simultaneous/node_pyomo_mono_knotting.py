@@ -11,6 +11,10 @@ and numbers of observations.
 KNOTTING: each trajectory is split at its knot times tau_1 < ... < tau_K (known a priori) into K+1 phases. Every phase gets
 its own collocation grid, with its own number of nodes. The state jumps there are 'hard knots': the last node of phase p-1 (x^-) and the first node of phase p (x^+) sit at the same
 time tau_p but are distinct variables, linked by the event (knotting) condition - x^+ = x^- + a_p e_jump.
+knot_type chooses how that condition enters the NLP:
+    'constraint'  an equality constraint (the hard knot above)
+    'penalty'     no knot constraint; the objective gains knot_penalty_param * sum_knots ||x^+ - x^- - a_p e_jump||^2
+                  (a soft knot: the first node of every later phase is then a free variable)
 The phases and their node counts are not chosen here: knotting.build_knotted_trajectories() builds them from the benchmark data
 and returns the trajectory dictionaries this model takes.
 
@@ -30,7 +34,8 @@ from src.models.simultaneous.barycentric_lagrange_collocation import Barycentric
 class KnottedNODEPyomo:
     """
     Monolithic Pyomo model to train a single collocation-based Neural ODE jointly over T
-    trajectories with the IPOPT solver, using block-diagonal NLP structure, with a hard knot at every state jump.
+    trajectories with the IPOPT solver, using block-diagonal NLP structure, with a knot at every state jump
+    (knot_type: a hard constraint, or a quadratic penalty in the objective).
     """
     def __init__(self,
             trajs: list[dict],
@@ -39,6 +44,8 @@ class KnottedNODEPyomo:
             param_lower_bound: float, param_upper_bound: float,
             l2_reg_param: float,
             jump_state_idx: int = 0,
+            knot_type: str = 'constraint',
+            knot_penalty_param: float = 0.1,
             seed: int = None,
             transcription_method: str = 'dc',
             irrdc_param: float = None,
@@ -57,6 +64,11 @@ class KnottedNODEPyomo:
                              'num_colloc_nodes' (collocation nodes of the phase, at least 3).
                              The start of every phase after the first is a state jump (hard knot), strictly inside (0, end_time).
             - jump_state_idx: KNOTTING: 0-based column of Y_obs that the knot amount is added to.
+            - knot_type: KNOTTING: 'constraint' (default) imposes the knot condition x^+ = x^- + a e_jump as an equality
+                constraint; 'penalty' builds no knot constraint and adds knot_penalty_param * sum_knots ||x^+ - x^- - a e_jump||^2
+                to the objective instead.
+            - knot_penalty_param: KNOTTING: weight of that penalty (> 0); only read when knot_type = 'penalty'. It is not
+                divided by the number of observations, unlike the data misfit.
 
         The data misfit term fits each phase's collocation polynomial to the raw observations positioned at obs_times
         (resample_obs=False in node_pyomo_mono.py). Needs obs_times[0] == 0, because the initial condition is pinned to the
@@ -107,6 +119,13 @@ class KnottedNODEPyomo:
         if not 0 <= jump_state_idx < self.state_dim:
             raise ValueError(f"jump_state_idx must be in [0, {self.state_dim}); got {jump_state_idx}.")
         self.jump_state_idx = jump_state_idx
+        # KNOTTING: how the knot condition enters the NLP
+        if knot_type not in ('constraint', 'penalty'):
+            raise ValueError(f"knot_type must be 'constraint' or 'penalty'; got {knot_type!r}.")
+        if knot_type == 'penalty' and (knot_penalty_param is None or knot_penalty_param <= 0):
+            raise ValueError(f"knot_type='penalty' needs knot_penalty_param > 0; got {knot_penalty_param!r}.")
+        self.knot_type = knot_type
+        self.knot_penalty_param = knot_penalty_param
 
         for traj in range(self.num_traj):
             if self.obs_times[traj][0] != 0.0:
@@ -200,7 +219,7 @@ class KnottedNODEPyomo:
         '''(total_colloc_nodes, D) initial values for Y_star. Each phase is initialised by linear interpolation
         of that phase's own observations, anchored at the phase's start value: the first observation for phase 0, and the
         previous phase's end guess plus the knot amount for later phases. So the guess already satisfies the
-        initial-condition and knot constraints and never interpolates across a jump.'''
+        initial-condition constraints and the knot conditions (the knot penalty starts at zero) and never interpolates across a jump.'''
         Y_init = np.empty((self.total_colloc_nodes, self.state_dim), dtype=float)
         for phase, ph in enumerate(self.phases):
             t, Y = self.obs_times[ph['traj']], self.Y_obs[ph['traj']]
@@ -272,8 +291,27 @@ class KnottedNODEPyomo:
 
         return mse + self.l2_reg_param * l2_norm
 
+    def knot_residual(self, model, phase, d):
+        '''KNOTTING: residual of the knot condition at the start of phase 'phase' (not a trajectory's first), state d (1-indexed):
+        x^+ - x^- - a e_jump, zero when the knot condition holds. x^+ is the phase's first node and x^- the previous phase's
+        last node, which is the row before it in the stacked Y_star.'''
+        offset = self.phase_offset[phase]
+        jump = self.phases[phase]['jump'] if (d - 1) == self.jump_state_idx else 0.0
+        return model.Y_star[offset + 1, d] - model.Y_star[offset, d] - jump
+
+    def knot_penalty_rule(self, model):
+        '''KNOTTING: knot_penalty_param * sum_knots ||x^+ - x^- - a e_jump||^2, over every knot of every trajectory.'''
+        return self.knot_penalty_param * sum(
+            self.knot_residual(model, phase, d)**2
+            for phase, ph in enumerate(self.phases) if ph['prev'] is not None
+            for d in model.d
+        )
+
     def dc_objective_rule(self, model):
-        return sum(self.single_traj_objective_rule(model, traj) for traj in range(self.num_traj))
+        obj = sum(self.single_traj_objective_rule(model, traj) for traj in range(self.num_traj))
+        if self.knot_type == 'penalty' and self.num_phases > self.num_traj: # KNOTTING: soft knots (if there is any knot)
+            obj = obj + self.knot_penalty_rule(model)
+        return obj
 
     def irrdc_objective_rule(self, model, nn_output_res):
         '''Returns the objective function for IRR-DC: the single-trajectory IRR-DC objective summed over the T trajectories.'''
@@ -332,20 +370,20 @@ class KnottedNODEPyomo:
         #------ INITIAL CONDITION CONSTRAINTS (one per trajectory) + KNOT CONSTRAINTS (one per later phase) ------
         # Each trajectory's first node (offset+1 for its first phase, offset = phase_offset[phase]) is pinned to its
         # initial condition self.y0[traj]: the first observation.
-        # KNOTTING: the first node of every later phase is tied to the last node of the previous phase by the
-        # knot condition x^+ = x^- + a e_jump.
+        # KNOTTING: with knot_type = 'constraint', the first node of every later phase is tied to the last node of the
+        # previous phase by the knot condition x^+ = x^- + a e_jump. With knot_type = 'penalty' there is no knot constraint
+        # (model.knot does not exist): that node is a free variable and the knot condition is penalised in the objective.
         self.model.initial_condition = pyo.ConstraintList()
-        self.model.knot = pyo.ConstraintList()
+        if self.knot_type == 'constraint':
+            self.model.knot = pyo.ConstraintList()
         for phase, ph in enumerate(self.phases):
             offset = self.phase_offset[phase]
             if ph['prev'] is None:
                 for d in self.model.d:
                     self.model.initial_condition.add(self.model.Y_star[offset + 1, d] == float(self.y0[ph['traj'], d-1]))
-            else:
-                prev_last = offset # global 1-index of the previous phase's last node (the row before this phase's first)
+            elif self.knot_type == 'constraint':
                 for d in self.model.d:
-                    jump = ph['jump'] if (d - 1) == self.jump_state_idx else 0.0
-                    self.model.knot.add(self.model.Y_star[offset + 1, d] == self.model.Y_star[prev_last, d] + jump)
+                    self.model.knot.add(self.knot_residual(self.model, phase, d) == 0)
 
         # --------- COLLOCATION CONSTRAINT --------
         # LHS of ODE_colloc (dY_star/dt) as pyomo expressions -- BLOCK DIAGONAL: the derivative at a
@@ -407,10 +445,12 @@ class KnottedNODEPyomo:
         # first node (whose value is already pinned by the trajectory's initial-condition constraint
         # or, KNOTTING, by the phase's knot constraint). This keeps every phase square (N unknowns,
         # 1 + (N-1) equations per state); collocating at both nodes of a knot would be overdetermined.
+        # KNOTTING: with knot_type = 'penalty' the first node of a later phase has no equation at all, so each such
+        # phase has one free value per state (N unknowns, N-1 equations), held near the knot condition by the penalty.
         self.model.ode = pyo.ConstraintList()
         for g in range(1, self.total_colloc_nodes + 1):
             if self.node_local[g - 1] == 0:
-                continue  # first node of a phase -> initial condition / knot, skip
+                continue  # first node of a phase -> initial condition / knot (constraint or penalty), skip
             for d in self.model.d:
                 self.model.ode.add(self.model.ode_lhs_colloc[g, d] == nn_output_colloc[g-1, d-1])
 
@@ -534,6 +574,13 @@ class KnottedNODEPyomo:
             b = self.pyomo_var_to_numpy(self.model.bs[l].b, (1, self.layer_sizes[l]))
             print(f"Layer {l}: W range [{W.min():.4f}, {W.max():.4f}], |W| mean {np.abs(W).mean():.4f}")
             print(f"Layer {l}: b range [{b.min():.4f}, {b.max():.4f}], |b| mean {np.abs(b).mean():.4f}")
+
+    def get_knot_gaps(self):
+        '''KNOTTING: (num_knots, D) residuals x^+ - x^- - a e_jump of the knot conditions at the current values of Y_star, one row
+        per knot in phase order. Zero (to solver tolerance) with knot_type = 'constraint'; with 'penalty' they show how far
+        the soft knots are from the knot condition. (0, D) if no trajectory has a knot.'''
+        return np.array([[pyo.value(self.knot_residual(self.model, phase, d)) for d in self.model.d]
+                         for phase, ph in enumerate(self.phases) if ph['prev'] is not None], dtype=float).reshape(-1, self.state_dim)
 
     def get_phase_solution(self, traj: int):
         '''KNOTTING: current Y_star values of trajectory traj, phase by phase: list of (grid (N,), Y (N, D)).

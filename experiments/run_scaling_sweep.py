@@ -7,7 +7,8 @@ and, for each T, trains the enabled Neural-ODE models on the same split, one cal
 -- monolithic collocation model (Pyomo/IPOPT, block-diagonal DC or IRR-DC) -> 'mono'
 -- ADMM consensus collocation model (Pyomo/IPOPT, DC or IRR-DC)            -> 'admm'
 -- sequential Neural ODE baseline (PyTorch / torchdiffeq)                  -> 'seq'
--- knotted monolithic collocation model (hard knot at every state jump)    -> 'knotted_mono'
+-- knotted monolithic collocation model (knot at every state jump: a hard  -> 'knotted_mono'
+   constraint or, with --knot_type penalty, a penalty in the objective)
 
 This script owns the train/test split and the per-repeat seed derivation; the core is a pure trainer that receives
 the resulting trajectories and seed and knows nothing about sweeps or repeats.
@@ -91,6 +92,8 @@ def main():
         base_settings['min_colloc_nodes'] = args.min_colloc_nodes
     if args.colloc_node_density is not None:
         base_settings['colloc_node_density'] = args.colloc_node_density
+    base_settings['knot_type'] = args.knot_type
+    base_settings['knot_penalty_param'] = args.knot_penalty_param
     base_settings['seq']['use_jumps'] = args.seq_use_jumps
     if args.run_admm_baseline:
         base_settings['admm'].update(consensus_aggregator=args.consensus_aggregator, sub_nlp_warmstart=args.sub_nlp_warmstart)
@@ -130,6 +133,9 @@ def main():
             "transcription_method": args.transcription_method,
             "irrdc_param": args.irrdc_param,
             "num_res_eval_nodes": args.num_res_eval_nodes,
+            # knotted model: 'constraint' (hard knots) | 'penalty' (soft knots, weight knot_penalty_param)
+            "knot_type": args.knot_type,
+            "knot_penalty_param": args.knot_penalty_param,
             # data misfit (ADMM + monolithic): resampled observations, or raw observations on num_colloc_nodes nodes
             # (None -> one collocation node per observation)
             "resample_obs": args.resample_obs,
@@ -356,8 +362,14 @@ if __name__ == "__main__":
     parser.add_argument("--run_sequential_baseline", action=argparse.BooleanOptionalAction, default=False,
                         help="Train the sequential torchdiffeq baseline (default OFF; --run_sequential_baseline to enable).")
     parser.add_argument("--run_knotted_baseline", action=argparse.BooleanOptionalAction, default=False,
-                        help="Train the knotted monolithic model, with a hard knot at every known state jump "
-                             "(default OFF; --run_knotted_baseline to enable).")
+                        help="Train the knotted monolithic model, with a knot at every known state jump: hard, or soft "
+                             "with --knot_type penalty (default OFF; --run_knotted_baseline to enable).")
+    parser.add_argument("--knot_type", type=str, choices=("constraint", "penalty"), default="constraint",
+                        help="Knotted model: how the knot condition x+ = x- + a e_jump at every known state jump enters "
+                             "the NLP. 'constraint' (default) = an equality constraint (hard knot); 'penalty' = no knot "
+                             "constraint, the objective gains knot_penalty_param * sum_knots ||x+ - x- - a e_jump||^2.")
+    parser.add_argument("--knot_penalty_param", type=float, default=0.1,
+                        help="Knotted model with --knot_type penalty: weight of the knot penalty (default 0.1).")
     parser.add_argument("--seq_use_jumps", action="store_true", default=False,
                         help="Sequential baseline: restart the solver at each known state jump (default: jumps ignored).")
     parser.add_argument("--adaptive_penalty", action=argparse.BooleanOptionalAction, default=True,

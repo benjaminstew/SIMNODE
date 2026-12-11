@@ -55,6 +55,12 @@ def main():
                    help="mono, admm: nodes per trajectory, instead of the node rule.")
     p.add_argument("--resample_obs", action="store_true",
                    help="mono, admm: resample the observations onto the collocation nodes with a cubic spline.")
+    p.add_argument("--knot_type", choices=("constraint", "penalty"), default=None,
+                   help="knotted_mono: how the knot condition x+ = x- + a e_jump at every known state jump enters the NLP. "
+                        "constraint (default): an equality constraint (hard knot). penalty: no knot constraint; the "
+                        "objective gains knot_penalty_param * sum_knots ||x+ - x- - a e_jump||^2 (soft knot).")
+    p.add_argument("--knot_penalty_param", type=float, default=None,
+                   help="knotted_mono with --knot_type penalty: weight of the knot penalty (default 0.1).")
     p.add_argument("--param_bound", type=float, default=None)
     p.add_argument("--state_bounds", type=float, nargs=2, default=None, metavar=("LO", "HI"))
     p.add_argument("--transcription_method", choices=("dc", "irrdc"), default=None)
@@ -95,7 +101,7 @@ def main():
     settings['resample_obs'] = args.resample_obs
     settings['seq']['use_jumps'] = args.seq_use_jumps
     for key in ('l2_reg_param', 'min_colloc_nodes', 'colloc_node_density', 'num_colloc_nodes', 'param_bound',
-                'transcription_method', 'irrdc_param', 'num_res_eval_nodes'):
+                'transcription_method', 'irrdc_param', 'num_res_eval_nodes', 'knot_type', 'knot_penalty_param'):
         if getattr(args, key) is not None:
             settings[key] = getattr(args, key)
     if args.state_bounds is not None:
@@ -140,6 +146,10 @@ def main():
             "Test data": f"{len(test_trajs)} trajectories from `{args.test_data_path}`",
             "Results file": f"`{args.results_path}`",
             "Collocation grid": f"{run['num_nodes_total']} nodes in {run['num_phases']} phases",
+            **({} if args.method != 'knotted_mono' else {"Knots": (
+                ("hard (equality constraint)" if settings['knot_type'] == 'constraint' else
+                 f"soft (penalty, weight {settings['knot_penalty_param']:g})")
+                + ("" if run['knot_gap_rms'] is None else f", RMS gap {run['knot_gap_rms']:.3e}"))}),
             "Outcome": f"{info.get('termination_condition', '-')} after {run['train_runtime_s']:.1f} s",
             "Rollout MSE": f"train {mses['train']:.3e}, test {mses['test']:.3e}",
         })
